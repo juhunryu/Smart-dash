@@ -1,11 +1,12 @@
 <!DOCTYPE html>
 <html lang="ko">
 <head>
+  <link rel="manifest" href="./manifest.json">
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <meta name="theme-color" content="#000000" />
   <meta name="mobile-web-app-capable" content="yes" />
-  <title>Mochi Daily Dashboard v2</title>
+  <title>Mochi Daily Dashboard v3</title>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; user-select: none; }
     body, html {
@@ -21,15 +22,8 @@
       transition: transform 2s ease-in-out, opacity 1.5s ease-in-out;
       opacity: 1;
     }
-    /* 야간 자동 디밍 모드 */
-    #app-container.night-dim {
-      opacity: 0.42;
-    }
-    canvas {
-      display: block;
-      width: 100%; height: 100%;
-    }
-    /* 상단 데일리보드 */
+    #app-container.night-dim { opacity: 0.42; }
+    canvas { display: block; width: 100%; height: 100%; }
     #top-board {
       position: absolute; top: 20px; left: 28px; right: 28px;
       display: flex; justify-content: space-between; align-items: flex-start;
@@ -38,14 +32,12 @@
     }
     #clock-box .time {
       font-size: clamp(2rem, 5vw, 3.2rem);
-      font-weight: bold;
-      letter-spacing: 2px;
+      font-weight: bold; letter-spacing: 2px;
       text-shadow: 0 0 12px currentColor;
     }
     #clock-box .date {
       font-size: clamp(0.85rem, 2vw, 1.1rem);
-      opacity: 0.75;
-      margin-top: 4px;
+      opacity: 0.75; margin-top: 4px;
     }
     #status-box {
       text-align: right;
@@ -54,8 +46,6 @@
     }
     #weather-info { text-shadow: 0 0 8px currentColor; }
     #battery-info { opacity: 0.75; font-size: 0.9em; }
-
-    /* 하단 미니 대시보드 */
     #bottom-board {
       position: absolute; bottom: 18px; left: 28px; right: 28px;
       display: flex; justify-content: space-between; align-items: center;
@@ -63,18 +53,12 @@
       opacity: 0.65;
       transition: opacity 0.4s ease;
     }
-    .badge-group {
-      display: flex; gap: 8px; align-items: center;
-    }
+    .badge-group { display: flex; gap: 8px; align-items: center; }
     .badge {
       border: 1px solid currentColor;
-      padding: 3px 8px;
-      border-radius: 4px;
-      pointer-events: auto;
-      cursor: pointer;
+      padding: 3px 8px; border-radius: 4px;
+      pointer-events: auto; cursor: pointer;
     }
-
-    /* 시작 오버레이 */
     #start-overlay {
       position: fixed; inset: 0;
       background: rgba(0, 0, 0, 0.92);
@@ -91,8 +75,8 @@
 <body>
 
 <div id="start-overlay">
-  <h1>[ MOCHI DAILY DASHBOARD v2 ]</h1>
-  <p>화면을 터치하면 대시보드가 시작됩니다.<br>(시계 · 날씨 · 배터리 · 자동 야간 밝기 · 졸린 눈 모드)</p>
+  <h1>[ MOCHI DAILY DASHBOARD v3 ]</h1>
+  <p>화면을 터치하면 대시보드가 시작됩니다.<br>(STATE 배지를 누르면 표정 미리보기)</p>
 </div>
 
 <div id="app-container">
@@ -119,347 +103,405 @@
 </div>
 
 <script>
-const container = document.getElementById('app-container');
-const canvas = document.getElementById('canvas');
-const ctx = canvas.getContext('2d');
-const overlay = document.getElementById('start-overlay');
+'use strict';
 
-const timeEl = document.getElementById('time-display');
-const dateEl = document.getElementById('date-display');
-const weatherEl = document.getElementById('weather-info');
-const batteryEl = document.getElementById('battery-info');
-const moodBadge = document.getElementById('mood-badge');
-const dimToggle = document.getElementById('dim-toggle');
-const sensorHud = document.getElementById('sensor-hud');
+// ===== 0. 설정: 튜닝은 여기서만 =====
+const CONFIG = {
+  speedKmh: 70,          // 이 속도 이상이면 SPEED 표정
+  micThreshold: 45,      // 소리 민감도 (차 안이 시끄러우면 올리기)
+  micHoldFrames: 20,     // 이 프레임 수만큼 계속 커야 MUSIC (순간 잡음 무시)
+  shockThreshold: 15,    // 충격 감도 (m/s², 낮출수록 민감)
+  lowBatteryPct: 15,
+  hotTempC: 30,
+  weatherRefreshMs: 30 * 60 * 1000,
+  colors: ['#00f0ff', '#ff2a85', '#39ff14', '#ffbe0b', '#ffffff'],
+};
+
+// ===== 1. 기본 요소 & 저장소 =====
+const $ = (id) => document.getElementById(id);
+const container = $('app-container'), canvas = $('canvas'), ctx = canvas.getContext('2d');
+const overlay = $('start-overlay'), timeEl = $('time-display'), dateEl = $('date-display');
+const weatherEl = $('weather-info'), batteryEl = $('battery-info');
+const moodBadge = $('mood-badge'), dimToggle = $('dim-toggle'), sensorHud = $('sensor-hud');
+
+const store = {
+  get(k, d) { try { return localStorage.getItem('mochi.' + k) ?? d; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem('mochi.' + k, v); } catch {} },
+};
 
 let width, height;
-function resize() {
-  width = canvas.width = window.innerWidth;
-  height = canvas.height = window.innerHeight;
-}
-window.addEventListener('resize', resize);
+function resize() { width = canvas.width = innerWidth; height = canvas.height = innerHeight; }
+addEventListener('resize', resize);
 resize();
 
 const state = {
-  mood: 'IDLE',
-  moodTimer: 0,
-  eyeColor: '#00f0ff',
-  blink: 0,
-  lookX: 0, lookY: 0,
-  audioLevel: 0,
-  speedKmh: 0,
-  lastHeading: null,
+  started: false,
+  mood: 'IDLE', moodTimer: 0,
+  eyeColor: store.get('eyeColor', '#00f0ff'),
+  dimMode: store.get('dimMode', 'AUTO'),
+  blink: 0, lookX: 0, lookY: 0,
+  audioLevel: 0, speedKmh: 0, lastHeading: null,
   dashboardVisible: true,
-  dimMode: 'AUTO', // 'AUTO', 'DAY', 'NIGHT'
-  isNightTime: false,
-  isSleepyHour: false
+  isNightTime: false, isSleepyHour: false,
+  lowBattery: false, raining: false, hot: false,
+  coords: null,
 };
 
 function setThemeColor(color) {
   state.eyeColor = color;
   document.body.style.color = color;
+  store.set('eyeColor', color);
+}
+setThemeColor(state.eyeColor);
+dimToggle.textContent = `BRIGHT: ${state.dimMode}`;
+
+// ===== 2. 표정 상태 시스템 =====
+// 이벤트 표정은 우선순위가 높을수록 덮어쓰기 가능. 목록에 없으면 0 (기본 상태 표정)
+const PRIORITY = { SHOCK: 3, HAPPY: 2, SPEED: 2, MUSIC: 1, CHARGING: 1 };
+const prio = (m) => PRIORITY[m] || 0;
+
+function showMood(mood) {
+  if (state.mood === mood) return;
+  state.mood = mood;
+  moodBadge.textContent = `STATE: ${mood}`;
 }
 
-function setMood(newMood, duration = 2500) {
-  state.mood = newMood;
+// 이벤트가 없을 때 돌아갈 "기본 상태" 표정
+function baseMood() {
+  if (state.lowBattery) return 'LOWBAT';
+  if (state.isSleepyHour) return 'SLEEPY';
+  if (state.raining) return 'RAIN';
+  if (state.hot) return 'HOT';
+  return 'IDLE';
+}
+
+function setMood(mood, duration = 2500, force = false) {
+  const active = Date.now() < state.moodTimer;
+  if (!force && active && prio(mood) < prio(state.mood)) return;
   state.moodTimer = Date.now() + duration;
-  moodBadge.textContent = `STATE: ${newMood}`;
+  showMood(mood);
 }
 
-// 밝기 모드 적용
+function tickMood() {
+  if (Date.now() >= state.moodTimer) showMood(baseMood());
+}
+
+// ===== 3. 표정 그리기 (표정 하나 = 함수 하나) =====
+function eye(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.roundRect(x - w / 2, y - h / 2, w, h, r);
+  ctx.fill();
+}
+function tiltedEye(x, y, w, h, r, angle) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(angle);
+  eye(0, 0, w, h, r);
+  ctx.restore();
+}
+const bothEyes = (g, fn) => [-1, 1].forEach((dir) => fn(dir, g.cx + dir * g.eyeGap));
+
+const faces = {
+  IDLE: (g) => {
+    const h = state.blink ? 10 : g.baseH;
+    bothEyes(g, (d, x) => eye(x, g.cy, g.baseW, h, 28));
+  },
+  SLEEPY: (g) => {
+    const h = state.blink ? 6 : g.baseH * 0.28;
+    bothEyes(g, (d, x) => eye(x, g.cy + 12, g.baseW * 1.05, h, 12));
+    ctx.font = 'bold 20px monospace';
+    const bob = Math.sin(Date.now() / 400) * 5;
+    ctx.fillText('zZ', g.cx + g.eyeGap + g.baseW * 0.65, g.cy - g.baseH * 0.25 + bob);
+  },
+  HAPPY: (g) => {
+    bothEyes(g, (d, x) => {
+      ctx.beginPath();
+      ctx.moveTo(x - g.baseW * 0.4, g.cy + 10);
+      ctx.lineTo(x, g.cy - g.baseH * 0.25);
+      ctx.lineTo(x + g.baseW * 0.4, g.cy + 10);
+      ctx.stroke();
+    });
+  },
+  SHOCK: (g) => {
+    const sx = (Math.random() - 0.5) * 10, sy = (Math.random() - 0.5) * 10;
+    bothEyes(g, (d, x) => eye(x + sx, g.cy + sy, g.baseW * 1.15, g.baseH * 1.15, 35));
+  },
+  MUSIC: (g) => {
+    const bounce = Math.min(35, state.audioLevel * 0.45);
+    bothEyes(g, (d, x) => eye(x, g.cy - bounce * 0.3, g.baseW, g.baseH * 0.6 + bounce, 22));
+  },
+  SPEED: (g) => {
+    bothEyes(g, (d, x) => {
+      ctx.beginPath();
+      ctx.moveTo(x + d * g.baseW * 0.3, g.cy - g.baseH * 0.25);
+      ctx.lineTo(x - d * g.baseW * 0.3, g.cy);
+      ctx.lineTo(x + d * g.baseW * 0.3, g.cy + g.baseH * 0.25);
+      ctx.stroke();
+    });
+  },
+  // --- 새 표정 ---
+  LOWBAT: (g) => {   // 배터리 부족: 축 처진 눈, 천천히 깜빡
+    ctx.globalAlpha = 0.6 + 0.25 * Math.sin(Date.now() / 600);
+    bothEyes(g, (d, x) => tiltedEye(x, g.cy + 22, g.baseW, g.baseH * 0.3, 14, d * 0.18));
+    ctx.globalAlpha = 1;
+  },
+  CHARGING: (g) => { // 충전 시작: 두근두근 + 번개
+    const s = 1 + 0.07 * Math.sin(Date.now() / 150);
+    bothEyes(g, (d, x) => eye(x, g.cy, g.baseW * s, g.baseH * s, 28));
+    ctx.save();
+    ctx.font = `${g.baseH * 0.5}px sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('⚡', g.cx, g.cy);
+    ctx.restore();
+  },
+  RAIN: (g) => {     // 비: 시무룩한 눈 + 눈물
+    bothEyes(g, (d, x) => tiltedEye(x, g.cy + 8, g.baseW, g.baseH * 0.55, 20, d * 0.22));
+    const fall = (Date.now() / 14) % 70;
+    ctx.globalAlpha = 1 - fall / 70;
+    ctx.beginPath();
+    ctx.arc(g.cx - g.eyeGap - g.baseW * 0.3, g.cy + g.baseH * 0.3 + fall, 6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  },
+  HOT: (g) => {      // 더움: 가늘게 뜬 눈 + 땀방울
+    const h = state.blink ? 6 : g.baseH * 0.22;
+    bothEyes(g, (d, x) => eye(x, g.cy + 8, g.baseW * 1.05, h, 10));
+    const x = g.cx + g.eyeGap + g.baseW * 0.7;
+    const y = g.cy - g.baseH * 0.2 + Math.sin(Date.now() / 500) * 4;
+    ctx.beginPath();
+    ctx.moveTo(x, y - 14);
+    ctx.quadraticCurveTo(x + 10, y + 2, x, y + 8);
+    ctx.quadraticCurveTo(x - 10, y + 2, x, y - 14);
+    ctx.fill();
+  },
+};
+
+// ===== 4. 렌더링 루프 =====
+function render() {
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(0, 0, width, height);
+  tickMood();
+
+  const m = Math.min(width, height);
+  const g = {
+    cx: width / 2 + state.lookX,
+    cy: height * 0.56 + state.lookY,
+    eyeGap: m * 0.34, baseW: m * 0.20, baseH: m * 0.25,
+  };
+  ctx.fillStyle = ctx.strokeStyle = ctx.shadowColor = state.eyeColor;
+  ctx.shadowBlur = 18;
+  ctx.lineWidth = 12;
+  ctx.lineCap = 'round';
+
+  (faces[state.mood] || faces.IDLE)(g);
+
+  sensorHud.textContent = `SPD: ${state.speedKmh} km/h | MIC: ${Math.round(state.audioLevel)}`;
+  requestAnimationFrame(render);
+}
+render();
+
+// ===== 5. 밝기 모드 =====
 function applyBrightness() {
-  let shouldDim = false;
-  if (state.dimMode === 'NIGHT') shouldDim = true;
-  else if (state.dimMode === 'DAY') shouldDim = false;
-  else shouldDim = state.isNightTime;
-
-  if (shouldDim) {
-    container.classList.add('night-dim');
-  } else {
-    container.classList.remove('night-dim');
-  }
+  const dim = state.dimMode === 'NIGHT' || (state.dimMode === 'AUTO' && state.isNightTime);
+  container.classList.toggle('night-dim', dim);
 }
-
 dimToggle.addEventListener('click', (e) => {
   e.stopPropagation();
   const modes = ['AUTO', 'NIGHT', 'DAY'];
   state.dimMode = modes[(modes.indexOf(state.dimMode) + 1) % modes.length];
   dimToggle.textContent = `BRIGHT: ${state.dimMode}`;
+  store.set('dimMode', state.dimMode);
   applyBrightness();
 });
 
-// 1. 시작 트리거
-overlay.addEventListener('click', async () => {
-  overlay.style.display = 'none';
-  if (document.documentElement.requestFullscreen) {
-    document.documentElement.requestFullscreen().catch(() => {});
-  }
-  if ('wakeLock' in navigator) {
-    try { await navigator.wakeLock.request('screen'); } catch (e) {}
-  }
-  initAudio();
-  initSensors();
-  initGPSAndWeather();
-  initBattery();
+// 표정 미리보기: STATE 배지를 누를 때마다 다음 표정을 3.5초간 보여줌
+let previewIdx = -1;
+moodBadge.addEventListener('click', (e) => {
+  e.stopPropagation();
+  const names = Object.keys(faces);
+  previewIdx = (previewIdx + 1) % names.length;
+  setMood(names[previewIdx], 3500, true);
 });
 
-// 2. 실시간 시계 & 야간 시간대 판별
+// ===== 6. 시계 =====
+const DAYS = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
 function updateClock() {
   const now = new Date();
   const hour = now.getHours();
-  const hh = String(hour).padStart(2, '0');
-  const mm = String(now.getMinutes()).padStart(2, '0');
-  const ss = String(now.getSeconds()).padStart(2, '0');
-  timeEl.textContent = `${hh}:${mm}:${ss}`;
-
-  const days = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
-  const yyyy = now.getFullYear();
-  const mon = String(now.getMonth() + 1).padStart(2, '0');
-  const dd = String(now.getDate()).padStart(2, '0');
-  dateEl.textContent = `${yyyy}.${mon}.${dd} (${days[now.getDay()]})`;
-
-  // 19:00 ~ 06:59 야간 자동 디밍 시간대
-  state.isNightTime = (hour >= 19 || hour < 7);
-  // 23:00 ~ 05:59 심야 졸린 눈 시간대
-  state.isSleepyHour = (hour >= 23 || hour < 6);
+  const p = (n) => String(n).padStart(2, '0');
+  timeEl.textContent = `${p(hour)}:${p(now.getMinutes())}:${p(now.getSeconds())}`;
+  dateEl.textContent = `${now.getFullYear()}.${p(now.getMonth() + 1)}.${p(now.getDate())} (${DAYS[now.getDay()]})`;
+  state.isNightTime = hour >= 19 || hour < 7;   // 야간 디밍
+  state.isSleepyHour = hour >= 23 || hour < 6;  // 졸린 눈
   applyBrightness();
 }
 setInterval(updateClock, 1000);
 updateClock();
 
-// 3. 배터리 잔량
+// ===== 7. 입력: 배터리 / 날씨 / GPS =====
 async function initBattery() {
-  if ('getBattery' in navigator) {
-    try {
-      const bat = await navigator.getBattery();
-      const updateBat = () => {
-        const pct = Math.round(bat.level * 100);
-        const charging = bat.charging ? '⚡' : '';
-        batteryEl.textContent = `BAT: ${pct}% ${charging}`;
-      };
-      updateBat();
-      bat.addEventListener('levelchange', updateBat);
-      bat.addEventListener('chargingchange', updateBat);
-    } catch (e) {}
-  }
+  if (!('getBattery' in navigator)) return;
+  try {
+    const bat = await navigator.getBattery();
+    let wasCharging = bat.charging;
+    const update = () => {
+      const pct = Math.round(bat.level * 100);
+      batteryEl.textContent = `BAT: ${pct}% ${bat.charging ? '⚡' : ''}`;
+      state.lowBattery = pct <= CONFIG.lowBatteryPct && !bat.charging;
+      if (bat.charging && !wasCharging) setMood('CHARGING', 4000);
+      wasCharging = bat.charging;
+    };
+    update();
+    bat.addEventListener('levelchange', update);
+    bat.addEventListener('chargingchange', update);
+  } catch {}
 }
 
-// 4. GPS 속도 + 실시간 날씨
-let weatherFetched = false;
-async function fetchWeather(lat, lon) {
+async function fetchWeather() {
+  if (!state.coords) return;
   try {
-    const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current_weather=true`;
-    const res = await fetch(url);
-    const data = await res.json();
-    const temp = Math.round(data.current_weather.temperature);
-    const code = data.current_weather.weathercode;
-    
+    const { lat, lon } = state.coords;
+    const res = await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current_weather=true`);
+    const { current_weather: cw } = await res.json();
+    const temp = Math.round(cw.temperature), code = cw.weathercode;
+
     let icon = '☀️ 맑음';
     if (code >= 1 && code <= 3) icon = '⛅ 구름조금';
     else if (code >= 45 && code <= 48) icon = '🌫️ 안개';
     else if (code >= 51 && code <= 67) icon = '🌧️ 비';
-    else if (code >= 71 && code <= 77) icon = '❄️ 눈';
+    else if ((code >= 71 && code <= 77) || code === 85 || code === 86) icon = '❄️ 눈';
     else if (code >= 80) icon = '⛈️ 소나기';
 
+    state.raining = (code >= 51 && code <= 67) || (code >= 80 && code <= 82) || code >= 95;
+    state.hot = temp >= CONFIG.hotTempC;
     weatherEl.textContent = `${icon} ${temp}°C`;
-  } catch (e) {
+  } catch {
     weatherEl.textContent = '날씨 정보 없음';
   }
 }
 
-function initGPSAndWeather() {
+function initGPS() {
   if (!('geolocation' in navigator)) return;
   navigator.geolocation.watchPosition((pos) => {
     const { latitude, longitude, speed, heading } = pos.coords;
-    if (!weatherFetched) {
-      weatherFetched = true;
-      fetchWeather(latitude, longitude);
+    if (!state.coords) {
+      state.coords = { lat: latitude, lon: longitude };
+      fetchWeather();
+      setInterval(fetchWeather, CONFIG.weatherRefreshMs);
+    } else {
+      state.coords = { lat: latitude, lon: longitude };
     }
 
     state.speedKmh = Math.round((speed || 0) * 3.6);
-    if (state.speedKmh >= 70 && (state.mood === 'IDLE' || state.mood === 'SLEEPY')) {
-      setMood('SPEED', 3000);
-    }
+    if (state.speedKmh >= CONFIG.speedKmh) setMood('SPEED', 3000);
 
-    if (heading !== null && state.lastHeading !== null) {
-      let diff = heading - state.lastHeading;
-      if (diff > 180) diff -= 360;
-      if (diff < -180) diff += 360;
-      if (Math.abs(diff) > 15) {
-        state.lookX = Math.max(-40, Math.min(40, diff * 1.5));
+    if (typeof heading === 'number' && !Number.isNaN(heading)) {
+      if (state.lastHeading !== null) {
+        let diff = heading - state.lastHeading;
+        if (diff > 180) diff -= 360;
+        if (diff < -180) diff += 360;
+        if (Math.abs(diff) > 15) state.lookX = Math.max(-40, Math.min(40, diff * 1.5));
       }
+      state.lastHeading = heading;
     }
-    state.lastHeading = heading;
-  }, () => {
-    weatherEl.textContent = 'GPS 권한 필요';
-  }, { enableHighAccuracy: true });
+  }, () => { weatherEl.textContent = 'GPS 권한 필요'; }, { enableHighAccuracy: true });
 }
 
-// 5. 소리 & 자이로 반응
+// ===== 8. 입력: 소리 / 모션 =====
 async function initAudio() {
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-    const source = audioCtx.createMediaStreamSource(stream);
     const analyser = audioCtx.createAnalyser();
     analyser.fftSize = 256;
-    source.connect(analyser);
-
-    const dataArray = new Uint8Array(analyser.frequencyBinCount);
-    function checkAudio() {
-      analyser.getByteFrequencyData(dataArray);
-      let sum = 0;
-      for (let i = 0; i < dataArray.length; i++) sum += dataArray[i];
-      state.audioLevel = sum / dataArray.length;
-      if (state.audioLevel > 45 && state.mood !== 'SHOCK') {
-        setMood('MUSIC', 1500);
-      }
-      requestAnimationFrame(checkAudio);
-    }
-    checkAudio();
-  } catch (e) {}
+    audioCtx.createMediaStreamSource(stream).connect(analyser);
+    const data = new Uint8Array(analyser.frequencyBinCount);
+    let loudFrames = 0;
+    (function loop() {
+      analyser.getByteFrequencyData(data);
+      state.audioLevel = data.reduce((a, b) => a + b, 0) / data.length;
+      loudFrames = state.audioLevel > CONFIG.micThreshold ? loudFrames + 1 : 0;
+      if (loudFrames >= CONFIG.micHoldFrames) setMood('MUSIC', 1500);
+      requestAnimationFrame(loop);
+    })();
+  } catch {}
 }
 
+function onMotion(e) {
+  const a = e.acceleration;
+  let force;
+  if (a && a.x !== null) {
+    force = Math.hypot(a.x || 0, a.y || 0, a.z || 0);          // 중력 제외 가속도
+  } else {
+    const ag = e.accelerationIncludingGravity;
+    if (!ag) return;
+    force = Math.abs(Math.hypot(ag.x || 0, ag.y || 0, ag.z || 0) - 9.8);
+  }
+  if (force > CONFIG.shockThreshold) setMood('SHOCK', 2000);
+}
+
+// iOS는 사용자 터치 직후 모션 권한 요청이 필요
 function initSensors() {
-  window.addEventListener('devicemotion', (e) => {
-    const acc = e.acceleration || e.accelerationIncludingGravity;
-    if (!acc) return;
-    const force = Math.sqrt((acc.x || 0)**2 + (acc.y || 0)**2 + (acc.z || 0)**2);
-    if (Math.abs(force - 9.8) > 12) {
-      setMood('SHOCK', 2000);
-    }
-  });
+  const start = () => addEventListener('devicemotion', onMotion);
+  if (typeof DeviceMotionEvent !== 'undefined' && typeof DeviceMotionEvent.requestPermission === 'function') {
+    DeviceMotionEvent.requestPermission().then((r) => { if (r === 'granted') start(); }).catch(() => {});
+  } else {
+    start();
+  }
 }
 
-// 6. 터치 이벤트
-let touchTimer;
-let lastTap = 0;
+// ===== 9. 화면 유지 (Wake Lock) =====
+async function requestWakeLock() {
+  if (!('wakeLock' in navigator)) return;
+  try { await navigator.wakeLock.request('screen'); } catch {}
+}
+document.addEventListener('visibilitychange', () => {
+  if (state.started && document.visibilityState === 'visible') requestWakeLock();
+});
 
+// ===== 10. 시작 & 터치 =====
+overlay.addEventListener('click', () => {
+  overlay.style.display = 'none';
+  state.started = true;
+  initSensors(); // 터치 직후 가장 먼저 (iOS 권한 때문)
+  const root = document.documentElement;
+  if (root.requestFullscreen) root.requestFullscreen().catch(() => {});
+  requestWakeLock();
+  initAudio();
+  initGPS();
+  initBattery();
+});
+
+let touchTimer, lastTap = 0;
 canvas.addEventListener('pointerdown', () => {
   const now = Date.now();
   if (now - lastTap < 300) {
     state.dashboardVisible = !state.dashboardVisible;
-    document.getElementById('top-board').style.opacity = state.dashboardVisible ? '1' : '0';
-    document.getElementById('bottom-board').style.opacity = state.dashboardVisible ? '0.65' : '0';
+    $('top-board').style.opacity = state.dashboardVisible ? '1' : '0';
+    $('bottom-board').style.opacity = state.dashboardVisible ? '0.65' : '0';
   }
   lastTap = now;
-
   setMood('HAPPY', 2000);
   touchTimer = setTimeout(() => {
-    const colors = ['#00f0ff', '#ff2a85', '#39ff14', '#ffbe0b', '#ffffff'];
-    const next = colors[(colors.indexOf(state.eyeColor) + 1) % colors.length];
-    setThemeColor(next);
+    const c = CONFIG.colors;
+    setThemeColor(c[(c.indexOf(state.eyeColor) + 1) % c.length]);
   }, 800);
 });
-canvas.addEventListener('pointerup', () => clearTimeout(touchTimer));
+['pointerup', 'pointerleave', 'pointercancel'].forEach((ev) =>
+  canvas.addEventListener(ev, () => clearTimeout(touchTimer)));
 
-// 7. 번인 방지 & 자연스러운 움직임
+// ===== 11. 번인 방지 & 자연스러운 시선 =====
 setInterval(() => {
-  const shiftX = (Math.random() - 0.5) * 14;
-  const shiftY = (Math.random() - 0.5) * 14;
-  container.style.transform = `translate(${shiftX}px, ${shiftY}px)`;
-
-  if (state.mood === 'IDLE' || state.mood === 'SLEEPY') {
-    state.lookX = (Math.random() - 0.5) * (state.mood === 'SLEEPY' ? 10 : 30);
-    state.lookY = (Math.random() - 0.5) * (state.mood === 'SLEEPY' ? 6 : 15);
+  container.style.transform = `translate(${(Math.random() - 0.5) * 14}px, ${(Math.random() - 0.5) * 14}px)`;
+  if (prio(state.mood) === 0) {
+    const sleepy = state.mood === 'SLEEPY';
+    state.lookX = (Math.random() - 0.5) * (sleepy ? 10 : 30);
+    state.lookY = (Math.random() - 0.5) * (sleepy ? 6 : 15);
     state.blink = 1;
-    setTimeout(() => { state.blink = 0; }, state.mood === 'SLEEPY' ? 350 : 150);
+    setTimeout(() => { state.blink = 0; }, sleepy ? 350 : 150);
   }
 }, 4000);
-
-function drawPixelEye(x, y, w, h, radius) {
-  ctx.beginPath();
-  ctx.roundRect(x - w / 2, y - h / 2, w, h, radius);
-  ctx.fill();
-}
-
-// 8. 렌더링 루프
-function render() {
-  ctx.fillStyle = '#000000';
-  ctx.fillRect(0, 0, width, height);
-
-  // 기분 타이머 만료 시 기본 상태(심야에는 SLEEPY, 주간에는 IDLE)로 복귀
-  if (state.mood !== 'IDLE' && state.mood !== 'SLEEPY' && Date.now() > state.moodTimer) {
-    const defaultMood = state.isSleepyHour ? 'SLEEPY' : 'IDLE';
-    state.mood = defaultMood;
-    moodBadge.textContent = `STATE: ${defaultMood}`;
-  } else if (state.mood === 'IDLE' && state.isSleepyHour) {
-    state.mood = 'SLEEPY';
-    moodBadge.textContent = 'STATE: SLEEPY';
-  } else if (state.mood === 'SLEEPY' && !state.isSleepyHour) {
-    state.mood = 'IDLE';
-    moodBadge.textContent = 'STATE: IDLE';
-  }
-
-  const cx = width / 2 + state.lookX;
-  const cy = height * 0.56 + state.lookY;
-  const eyeGap = Math.min(width, height) * 0.34;
-  const baseW = Math.min(width, height) * 0.20;
-  const baseH = Math.min(width, height) * 0.25;
-
-  ctx.fillStyle = state.eyeColor;
-  ctx.shadowColor = state.eyeColor;
-  ctx.shadowBlur = 18;
-
-  if (state.mood === 'HAPPY') {
-    ctx.lineWidth = 12;
-    ctx.strokeStyle = state.eyeColor;
-    ctx.lineCap = 'round';
-    [-1, 1].forEach(dir => {
-      const ex = cx + dir * eyeGap;
-      ctx.beginPath();
-      ctx.moveTo(ex - baseW * 0.4, cy + 10);
-      ctx.lineTo(ex, cy - baseH * 0.25);
-      ctx.lineTo(ex + baseW * 0.4, cy + 10);
-      ctx.stroke();
-    });
-  } else if (state.mood === 'SHOCK') {
-    const shakeX = (Math.random() - 0.5) * 10;
-    const shakeY = (Math.random() - 0.5) * 10;
-    [-1, 1].forEach(dir => {
-      drawPixelEye(cx + dir * eyeGap + shakeX, cy + shakeY, baseW * 1.15, baseH * 1.15, 35);
-    });
-  } else if (state.mood === 'MUSIC') {
-    const bounce = Math.min(35, state.audioLevel * 0.45);
-    [-1, 1].forEach(dir => {
-      drawPixelEye(cx + dir * eyeGap, cy - bounce * 0.3, baseW, baseH * 0.6 + bounce, 22);
-    });
-  } else if (state.mood === 'SPEED') {
-    ctx.lineWidth = 12;
-    ctx.strokeStyle = state.eyeColor;
-    ctx.lineCap = 'round';
-    ctx.beginPath();
-    ctx.moveTo(cx - eyeGap - baseW * 0.3, cy - baseH * 0.25);
-    ctx.lineTo(cx - eyeGap + baseW * 0.3, cy);
-    ctx.lineTo(cx - eyeGap - baseW * 0.3, cy + baseH * 0.25);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.moveTo(cx + eyeGap + baseW * 0.3, cy - baseH * 0.25);
-    ctx.lineTo(cx + eyeGap - baseW * 0.3, cy);
-    ctx.lineTo(cx + eyeGap + baseW * 0.3, cy + baseH * 0.25);
-    ctx.stroke();
-  } else if (state.mood === 'SLEEPY') {
-    // 심야 졸린 눈 (반쯤 감긴 눈 - -)
-    const sleepyH = state.blink ? 6 : baseH * 0.28;
-    [-1, 1].forEach(dir => {
-      drawPixelEye(cx + dir * eyeGap, cy + 12, baseW * 1.05, sleepyH, 12);
-    });
-    // 우측 눈 옆에 작은 'Zzz' 표시
-    ctx.font = 'bold 20px monospace';
-    const zOffset = Math.sin(Date.now() / 400) * 5;
-    ctx.fillText('zZ', cx + eyeGap + baseW * 0.65, cy - baseH * 0.25 + zOffset);
-  } else {
-    const currentH = state.blink ? 10 : baseH;
-    [-1, 1].forEach(dir => {
-      drawPixelEye(cx + dir * eyeGap, cy, baseW, currentH, 28);
-    });
-  }
-
-  sensorHud.textContent = `SPD: ${state.speedKmh} km/h | MIC: ${Math.round(state.audioLevel)}`;
-  requestAnimationFrame(render);
-}
-
-render();
 </script>
 </body>
 </html>
